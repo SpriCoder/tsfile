@@ -38,7 +38,7 @@ from tsfile.schema import TSDataType as TSDataTypePy
 from tsfile.schema import DeviceID, DeviceTimeseriesMetadataGroup
 from tsfile.exceptions import TsFileCorruptedError
 from tsfile.s3 import is_object_uri
-from tsfile.expression import Comparison, Between, And, Or, Not, _MAX_EXPRESSION_DEPTH
+from tsfile.expression import Comparison, Between, SemanticSim, And, Or, Not, _MAX_EXPRESSION_DEPTH
 from tsfile.tag_filter import cache_key
 from .date_utils import parse_int_to_date
 from .tsfile_cpp cimport *
@@ -142,8 +142,18 @@ cdef ExpressionHandle _build_expression(object expr, int depth) except NULL:
     cdef ExpressionLiteral lower, upper
     cdef bytes column
     cdef ExpressionOp op
+    cdef float[::1] qview
     if depth >= _MAX_EXPRESSION_DEPTH:
         raise ValueError(f"Expression exceeds the maximum depth of {_MAX_EXPRESSION_DEPTH}")
+    if isinstance(expr, SemanticSim):
+        column = expr.column_name.lower().encode('utf-8')
+        if b'\x00' in column:
+            raise ValueError("Column name contains NUL")
+        qview = expr.query_vector
+        check_error(tsfile_expression_semantic_sim_ex(
+            column, &qview[0], <uint32_t>qview.shape[0], <float>expr.threshold,
+            <float>expr.radius_scale, &handle))
+        return handle
     if isinstance(expr, (Comparison, Between)):
         column = expr.column_name.lower().encode('utf-8')
         if b'\x00' in column:

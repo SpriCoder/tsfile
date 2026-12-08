@@ -448,6 +448,24 @@ cdef extern from "cwrapper/tsfile_cwrapper.h":
     ErrorCode tsfile_expression_between(const char* column, const ExpressionLiteral* lower,
                                         const ExpressionLiteral* upper, cppbool is_not,
                                         ExpressionHandle* out)
+    ErrorCode tsfile_expression_semantic_sim(const char* column, const float* query_vec,
+                                             uint32_t dim, float threshold,
+                                             ExpressionHandle* out)
+    ErrorCode tsfile_expression_semantic_sim_ex(const char* column, const float* query_vec,
+                                                uint32_t dim, float threshold,
+                                                float radius_scale,
+                                                ExpressionHandle* out)
+    ctypedef struct TsFileSemanticPruningStats:
+        uint64_t chunks_examined
+        uint64_t chunks_pruned
+        uint64_t pages_examined
+        uint64_t pages_pruned
+        uint64_t semantic_splits
+
+    void tsfile_reset_semantic_pruning_stats()
+    void tsfile_get_semantic_pruning_stats(TsFileSemanticPruningStats* out)
+    ErrorCode tsfile_set_semantic_split_config(float threshold, uint32_t min_points,
+                                               cppbool flush_on_split)
     ExpressionHandle tsfile_expression_and(ExpressionHandle left, ExpressionHandle right)
     ExpressionHandle tsfile_expression_or(ExpressionHandle left, ExpressionHandle right)
     ExpressionHandle tsfile_expression_not(ExpressionHandle child)

@@ -127,6 +127,19 @@ Expression::Ptr Expression::regexp(std::string reference, std::string pattern,
     }
 }
 
+Expression::Ptr Expression::semantic_sim(std::string reference,
+                                         std::vector<float> query_vec,
+                                         float threshold, float radius_scale) {
+    if (query_vec.empty() || radius_scale < 0.0f) {
+        return Ptr(new Expression(INVALID_EXPR));
+    }
+    auto expr = named(SEMANTIC_SIM, std::move(reference));
+    expr->operand_->semantic_query = std::move(query_vec);
+    expr->operand_->semantic_threshold = threshold;
+    expr->operand_->semantic_radius_scale = radius_scale;
+    return expr;
+}
+
 std::vector<std::string> Expression::referenced_columns() const {
     std::vector<std::string> columns;
     std::set<std::string> seen;

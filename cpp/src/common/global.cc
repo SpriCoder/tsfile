@@ -18,6 +18,7 @@
  */
 
 #include "global.h"
+#include "common/semantic_vector.h"
 
 #include <atomic>
 #include <exception>
@@ -305,6 +306,17 @@ void print_backtrace() {
 #endif
 
 std::map<std::string, InjectPoint> g_all_inject_points;
+
+// MMTsFile semantic pruning counters & adaptive split configuration
+std::atomic<uint64_t> g_semantic_chunks_examined(0);
+std::atomic<uint64_t> g_semantic_chunks_pruned(0);
+std::atomic<uint64_t> g_semantic_pages_examined(0);
+std::atomic<uint64_t> g_semantic_pages_pruned(0);
+std::atomic<uint64_t> g_semantic_splits(0);
+
+std::atomic<float> g_semantic_split_threshold(0.0f);
+std::atomic<uint32_t> g_semantic_split_min_points(16);
+std::atomic<bool> g_semantic_split_flush_chunk(true);
 
 #ifdef ENABLE_TEST
 void enable_injection(const char* inject_point_name, int count) {

@@ -20,6 +20,7 @@
 #include "tsfile_writer.h"
 
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <map>
 #include <new>
@@ -29,6 +30,7 @@
 #include "chunk_writer.h"
 #include "common/config/config.h"
 #include "common/global.h"
+#include "common/semantic_vector.h"
 #ifdef ENABLE_THREADS
 #include "common/thread_pool.h"
 #endif
@@ -1556,6 +1558,154 @@ int TsFileWriter::write_table(Tablet& tablet) {
             return r;
         };
 
+        // MMTsFile: Semantic-aware adaptive chunk/page splitting.
+        // When enabled (threshold > 0) and the tablet contains an MMV1 semantic
+        // embedding BLOB column, detect scene/semantic shifts and split aligned
+        // writes at semantic boundaries so each Chunk/Page keeps a tight
+        // VectorStatistics bounding radius.
+        const float sem_split_thresh =
+            common::g_semantic_split_threshold.load(std::memory_order_relaxed);
+        int sem_col_idx = -1;
+        if (sem_split_thresh > 0.0f) {
+            for (uint32_t i = 0; i < tablet.get_column_count(); ++i) {
+                if (tablet.column_categories_[i] ==
+                        common::ColumnCategory::FIELD &&
+                    tablet.schema_vec_->at(i).data_type_ == common::BLOB &&
+                    tablet.value_matrix_[i].string_col != nullptr) {
+                    const auto* sc = tablet.value_matrix_[i].string_col;
+                    for (uint32_t r = 0; r < tablet.get_cur_row_size(); ++r) {
+                        if (!tablet.bitmaps_[i].test(r)) {
+                            if (common::is_mmv1_blob(sc->get_str(r),
+                                                     sc->get_len(r))) {
+                                sem_col_idx = static_cast<int>(i);
+                            }
+                            break;
+                        }
+                    }
+                    if (sem_col_idx >= 0) break;
+                }
+            }
+        }
+
+        if (sem_col_idx >= 0) {
+            const uint32_t min_pts = std::max<uint32_t>(
+                1, common::g_semantic_split_min_points.load(
+                       std::memory_order_relaxed));
+            const bool flush_on_split =
+                common::g_semantic_split_flush_chunk.load(
+                    std::memory_order_relaxed);
+            const auto* sc = tablet.value_matrix_[sem_col_idx].string_col;
+            const auto& bm = tablet.bitmaps_[sem_col_idx];
+
+            for (auto& ctx : device_ctxs) {
+                struct SemSlice {
+                    uint32_t si;
+                    uint32_t ei;
+                    bool semantic_boundary;
+                };
+                std::vector<SemSlice> slices;
+                std::vector<double> run_sum;
+                uint32_t run_vec_cnt = 0;
+                uint32_t run_rows = ctx.initial_page_points;
+                std::vector<float> cur_vec;
+
+                for (const auto& seg : ctx.segments) {
+                    uint32_t slice_start = seg.si;
+                    for (uint32_t r = seg.si; r < seg.ei; ++r) {
+                        bool trigger_split = false;
+                        bool has_vec = false;
+                        if (!const_cast<BitMap&>(bm).test(r) &&
+                            common::parse_mmv1_vector(sc->get_str(r),
+                                                      sc->get_len(r),
+                                                      cur_vec)) {
+                            has_vec = true;
+                            if (run_vec_cnt > 0 && run_rows >= min_pts &&
+                                run_sum.size() == cur_vec.size()) {
+                                const double inv_n =
+                                    1.0 / static_cast<double>(run_vec_cnt);
+                                double dist_sq = 0.0;
+                                for (size_t d = 0; d < cur_vec.size(); ++d) {
+                                    const double diff =
+                                        static_cast<double>(cur_vec[d]) -
+                                        run_sum[d] * inv_n;
+                                    dist_sq += diff * diff;
+                                }
+                                if (std::sqrt(dist_sq) >
+                                    static_cast<double>(sem_split_thresh)) {
+                                    trigger_split = true;
+                                }
+                            }
+                        }
+                        if (trigger_split && r > slice_start) {
+                            slices.push_back({slice_start, r, true});
+                            common::g_semantic_splits.fetch_add(
+                                1, std::memory_order_relaxed);
+                            slice_start = r;
+                            run_sum.clear();
+                            run_vec_cnt = 0;
+                            run_rows = 0;
+                        }
+                        if (has_vec) {
+                            if (run_vec_cnt == 0) {
+                                run_sum.assign(cur_vec.size(), 0.0);
+                            }
+                            if (run_sum.size() == cur_vec.size()) {
+                                for (size_t d = 0; d < cur_vec.size(); ++d) {
+                                    run_sum[d] +=
+                                        static_cast<double>(cur_vec[d]);
+                                }
+                                ++run_vec_cnt;
+                            }
+                        }
+                        ++run_rows;
+                    }
+                    if (seg.ei > slice_start) {
+                        slices.push_back({slice_start, seg.ei, false});
+                    }
+                }
+
+                uint32_t page_pts = ctx.initial_page_points;
+                for (const auto& sl : slices) {
+                    std::vector<SegmentRange> one_seg = {{sl.si, sl.ei}};
+                    if (RET_FAIL(write_time_segments(ctx.tcw, one_seg,
+                                                     page_pts))) {
+                        unrecoverable_ = true;
+                        return ret;
+                    }
+                    for (auto& vt : ctx.value_tasks) {
+                        if (RET_FAIL(write_value_segments(
+                                vt.vcw, vt.col_idx, one_seg, page_pts))) {
+                            unrecoverable_ = true;
+                            return ret;
+                        }
+                    }
+                    page_pts = ctx.tcw->get_point_numer();
+                    if (sl.semantic_boundary) {
+                        if (ctx.tcw->has_current_page_data()) {
+                            if (RET_FAIL(ctx.tcw->seal_current_page())) {
+                                unrecoverable_ = true;
+                                return ret;
+                            }
+                        }
+                        for (auto& vt : ctx.value_tasks) {
+                            if (vt.vcw->has_current_page_data()) {
+                                if (RET_FAIL(vt.vcw->seal_current_page())) {
+                                    unrecoverable_ = true;
+                                    return ret;
+                                }
+                            }
+                        }
+                        if (flush_on_split) {
+                            if (RET_FAIL(flush())) {
+                                unrecoverable_ = true;
+                                return ret;
+                            }
+                        }
+                        page_pts = 0;
+                    }
+                }
+            }
+        } else
 #ifdef ENABLE_THREADS
         if (g_config_value_.parallel_write_enabled_ &&
             common::g_thread_pool_ != nullptr) {

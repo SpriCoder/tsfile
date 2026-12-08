@@ -1276,6 +1276,32 @@ ERRNO tsfile_expression_between(const char* column,
                                 const ExpressionLiteral* upper, bool is_not,
                                 ExpressionHandle* out);
 
+/**
+ * MMTsFile: Create a semantic cosine-similarity predicate on a BLOB embedding
+ * column (sim(column, query_vec) >= threshold). Uses VectorStatistics
+ * Cauchy-Schwarz upper bounds for zero-false-negative Chunk/Page pruning.
+ */
+ERRNO tsfile_expression_semantic_sim(const char* column,
+                                     const float* query_vec, uint32_t dim,
+                                     float threshold, ExpressionHandle* out);
+ERRNO tsfile_expression_semantic_sim_ex(const char* column,
+                                        const float* query_vec, uint32_t dim,
+                                        float threshold, float radius_scale,
+                                        ExpressionHandle* out);
+
+typedef struct TsFileSemanticPruningStats {
+    uint64_t chunks_examined;
+    uint64_t chunks_pruned;
+    uint64_t pages_examined;
+    uint64_t pages_pruned;
+    uint64_t semantic_splits;
+} TsFileSemanticPruningStats;
+
+void tsfile_reset_semantic_pruning_stats(void);
+void tsfile_get_semantic_pruning_stats(TsFileSemanticPruningStats* out);
+ERRNO tsfile_set_semantic_split_config(float threshold, uint32_t min_points,
+                                       bool flush_on_split);
+
 /** On success the parent owns the operands. On failure the caller retains them.
  * Binary operands must be distinct. A leaf has depth 1. Combining beyond
  * TSFILE_MAX_EXPRESSION_DEPTH returns NULL. Free only the root of a composed

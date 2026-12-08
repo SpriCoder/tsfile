@@ -1595,3 +1595,29 @@ cdef public api object reader_get_timeseries_metadata_c(TsFileReader reader,
         return device_timeseries_metadata_map_to_py(&mmap)
     finally:
         tsfile_free_device_timeseries_metadata_map(&mmap)
+
+
+def set_semantic_split_config(float threshold, int min_points=16, bint flush_on_split=True):
+    """Configure MMTsFile semantic-aware adaptive chunk/page splitting."""
+    if min_points <= 0:
+        raise ValueError("min_points must be positive")
+    check_error(tsfile_set_semantic_split_config(threshold, <uint32_t>min_points, flush_on_split))
+
+
+def reset_semantic_pruning_stats():
+    """Reset C++ MMTsFile chunk/page pruning and semantic split counters."""
+    tsfile_reset_semantic_pruning_stats()
+
+
+def get_semantic_pruning_stats():
+    """Return C++ MMTsFile chunk/page pruning and semantic split counters as a dict."""
+    cdef TsFileSemanticPruningStats stats
+    memset(&stats, 0, sizeof(TsFileSemanticPruningStats))
+    tsfile_get_semantic_pruning_stats(&stats)
+    return {
+        "chunks_examined": int(stats.chunks_examined),
+        "chunks_pruned": int(stats.chunks_pruned),
+        "pages_examined": int(stats.pages_examined),
+        "pages_pruned": int(stats.pages_pruned),
+        "semantic_splits": int(stats.semantic_splits),
+    }

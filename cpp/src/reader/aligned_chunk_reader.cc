@@ -25,6 +25,7 @@
 #include <type_traits>
 
 #include "common/global.h"
+#include "common/semantic_vector.h"
 #ifdef ENABLE_THREADS
 #include "common/thread_pool.h"
 #endif
@@ -1642,18 +1643,34 @@ int AlignedChunkReader::build_page_plan(Filter* filter, int& row_offset) {
             FieldFilter::Statistics field_statistics;
             for (uint32_t c = 0; c < num_cols; ++c) {
                 auto* col = value_columns_[c];
+                const Statistic* pstat = col->cur_page_header.statistic_;
+                if (pstat == nullptr &&
+                    (col->chunk_header.chunk_type_ & 0x3F) ==
+                        ONLY_ONE_PAGE_CHUNK_HEADER_MARKER &&
+                    col->chunk_meta != nullptr) {
+                    pstat = col->chunk_meta->statistic_;
+                }
                 field_statistics[col->chunk_meta->measurement_name_
                                      .to_std_string()] = {
-                    col->cur_page_header.statistic_,
-                    col->chunk_header.encoding_type_};
+                    pstat, col->chunk_header.encoding_type_};
             }
-            const int64_t row_count =
-                cur_time_page_header_.statistic_ != nullptr
-                    ? cur_time_page_header_.statistic_->count_
-                    : 0;
+            const Statistic* tstat = cur_time_page_header_.statistic_;
+            if (tstat == nullptr &&
+                (time_chunk_header_.chunk_type_ & 0x3F) ==
+                    ONLY_ONE_PAGE_CHUNK_HEADER_MARKER &&
+                time_chunk_meta_ != nullptr) {
+                tstat = time_chunk_meta_->statistic_;
+            }
+            const int64_t row_count = tstat != nullptr ? tstat->count_ : 0;
+            common::g_semantic_pages_examined.fetch_add(
+                1, std::memory_order_relaxed);
             const auto match =
                 field_filter_->classify(field_statistics, row_count);
             field_page_skip = match == FieldFilter::StatisticsMatch::None;
+            if (field_page_skip) {
+                common::g_semantic_pages_pruned.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
             page_info.needs_field_mask =
                 match == FieldFilter::StatisticsMatch::Possible;
         }

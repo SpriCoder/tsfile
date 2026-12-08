@@ -156,6 +156,27 @@ bool statistics_match(const Expression& expr,
                             : stat->count_ > 0;
     }
     if (stat->count_ == 0 || (all && !no_nulls)) return false;
+    if (expr.type_ == SEMANTIC_SIM) {
+        if (auto* blob_stat = dynamic_cast<const BlobStatistic*>(stat)) {
+            if (blob_stat->has_semantic_envelope()) {
+                const auto& q = expr.operand_->semantic_query;
+                const float tau = expr.operand_->semantic_threshold;
+                const float rscale = expr.operand_->semantic_radius_scale;
+                const float ub = blob_stat->cosine_upper_bound(
+                    q.data(), static_cast<uint32_t>(q.size()), rscale);
+                const float lb = blob_stat->cosine_lower_bound(
+                    q.data(), static_cast<uint32_t>(q.size()), rscale);
+                if (!negated) {
+                    // Predicate: sim >= tau
+                    return all ? (lb >= tau) : (ub >= tau);
+                } else {
+                    // Negated predicate: sim < tau
+                    return all ? (ub < tau) : (lb < tau);
+                }
+            }
+        }
+        return !all;
+    }
     if (auto* typed = dynamic_cast<const Int32Statistic*>(stat))
         return statistics_comparison(*typed, expr, negated, all, no_nulls,
                                      common::INT32, &Literal::int32_value);
@@ -248,6 +269,19 @@ int evaluate_value(const Expression& expr, common::TSDataType type,
     }
     satisfied = false;
     if (is_null) return common::E_OK;
+    if (expr.type_ == SEMANTIC_SIM) {
+        if (type != common::BLOB) return common::E_NOT_SUPPORT;
+        const auto& q = expr.operand_->semantic_query;
+        float sim = -2.0f;
+        if (!common::mmv1_cosine_similarity(
+                data, len, q.data(), static_cast<uint32_t>(q.size()), sim)) {
+            satisfied = false;
+            return common::E_OK;
+        }
+        const bool hit = (sim >= expr.operand_->semantic_threshold);
+        satisfied = negated ? !hit : hit;
+        return common::E_OK;
+    }
     const auto literal_type = expr.operand_->literal.type;
     if (type == common::BOOLEAN && literal_type == common::BOOLEAN)
         satisfied =

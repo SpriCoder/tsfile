@@ -28,6 +28,7 @@
 #include "common/allocator/alloc_base.h"
 #include "common/allocator/byte_stream.h"
 #include "common/db_common.h"
+#include "common/semantic_vector.h"
 
 #ifdef ENABLE_SIMD
 #include "simde/x86/sse4.2.h"
@@ -1379,50 +1380,414 @@ class TextStatistic : public Statistic {
 
 class BlobStatistic : public Statistic {
    public:
-    BlobStatistic() {
-        pa_ = new common::PageArena();
-        pa_->init(512, common::MOD_STATISTIC_OBJ);
+    BlobStatistic()
+        : pa_(new common::PageArena()),
+          owns_pa_(true),
+          has_semantic_envelope_(false),
+          envelope_corrupted_(false),
+          vec_dim_(0),
+          vec_count_(0),
+          vec_scale_(0.0f),
+          vec_radius_(0.0f),
+          q_centroid_(nullptr),
+          q_centroid_cap_(0),
+          acc_(nullptr) {
+        pa_->init(1024, common::MOD_STATISTIC_OBJ);
     }
 
-    BlobStatistic(common::PageArena* pa) {}
+    BlobStatistic(common::PageArena* pa)
+        : pa_(pa),
+          owns_pa_(false),
+          has_semantic_envelope_(false),
+          envelope_corrupted_(false),
+          vec_dim_(0),
+          vec_count_(0),
+          vec_scale_(0.0f),
+          vec_radius_(0.0f),
+          q_centroid_(nullptr),
+          q_centroid_cap_(0),
+          acc_(nullptr) {}
 
     ~BlobStatistic() { destroy(); }
 
-    void destroy() {
-        if (pa_) {
+    void destroy() override {
+        if (acc_ != nullptr) {
+            delete acc_;
+            acc_ = nullptr;
+        }
+        q_centroid_ = nullptr;
+        q_centroid_cap_ = 0;
+        if (owns_pa_ && pa_ != nullptr) {
             delete pa_;
             pa_ = nullptr;
         }
     }
 
-    FORCE_INLINE void reset() {
+    FORCE_INLINE void reset() override {
         count_ = 0;
         start_time_ = 0;
         end_time_ = 0;
+        has_semantic_envelope_ = false;
+        envelope_corrupted_ = false;
+        vec_dim_ = 0;
+        vec_count_ = 0;
+        vec_scale_ = 0.0f;
+        vec_radius_ = 0.0f;
+        if (acc_ != nullptr) {
+            acc_->reset();
+        }
     }
+
+    bool ensure_centroid_buf(uint16_t dim) const {
+        if (dim == 0 || pa_ == nullptr) return false;
+        if (q_centroid_ != nullptr && q_centroid_cap_ >= dim) {
+            return true;
+        }
+        void* mem = pa_->alloc(dim);
+        if (mem == nullptr) return false;
+        q_centroid_ = static_cast<int8_t*>(mem);
+        q_centroid_cap_ = dim;
+        return true;
+    }
+
+    void finalize_semantic_envelope() const {
+        if (acc_ == nullptr || acc_->count == 0) {
+            return;
+        }
+        if (envelope_corrupted_) {
+            has_semantic_envelope_ = false;
+            delete acc_;
+            acc_ = nullptr;
+            return;
+        }
+        const uint16_t d = acc_->dim;
+        if (!ensure_centroid_buf(d)) {
+            has_semantic_envelope_ = false;
+            delete acc_;
+            acc_ = nullptr;
+            return;
+        }
+        float scale = 0.0f;
+        float radius = 0.0f;
+        if (acc_->finalize(q_centroid_, scale, radius)) {
+            vec_dim_ = d;
+            vec_count_ = acc_->count;
+            vec_scale_ = scale;
+            vec_radius_ = radius;
+            has_semantic_envelope_ = true;
+        } else {
+            has_semantic_envelope_ = false;
+        }
+        delete acc_;
+        acc_ = nullptr;
+    }
+
+    bool has_semantic_envelope() const {
+        finalize_semantic_envelope();
+        return has_semantic_envelope_ && !envelope_corrupted_ &&
+               vec_dim_ > 0 && q_centroid_ != nullptr;
+    }
+
+    uint16_t semantic_dim() const {
+        finalize_semantic_envelope();
+        return vec_dim_;
+    }
+
+    float semantic_radius() const {
+        finalize_semantic_envelope();
+        return vec_radius_;
+    }
+
+    float cosine_upper_bound(const float* query, uint32_t q_dim,
+                             float radius_scale = 1.0f) const {
+        if (!has_semantic_envelope() || query == nullptr ||
+            static_cast<uint32_t>(vec_dim_) != q_dim) {
+            return 2.0f;
+        }
+        double dot = 0.0;
+        for (uint16_t j = 0; j < vec_dim_; ++j) {
+            dot += static_cast<double>(q_centroid_[j]) *
+                   static_cast<double>(query[j]);
+        }
+        dot *= static_cast<double>(vec_scale_);
+        return static_cast<float>(dot) + radius_scale * vec_radius_;
+    }
+
+    float cosine_lower_bound(const float* query, uint32_t q_dim,
+                             float radius_scale = 1.0f) const {
+        if (!has_semantic_envelope() || query == nullptr ||
+            static_cast<uint32_t>(vec_dim_) != q_dim) {
+            return -2.0f;
+        }
+        double dot = 0.0;
+        for (uint16_t j = 0; j < vec_dim_; ++j) {
+            dot += static_cast<double>(q_centroid_[j]) *
+                   static_cast<double>(query[j]);
+        }
+        dot *= static_cast<double>(vec_scale_);
+        return static_cast<float>(dot) - radius_scale * vec_radius_;
+    }
+
+    void copy_envelope_from(const BlobStatistic& that) {
+        that.finalize_semantic_envelope();
+        if (acc_ != nullptr) {
+            delete acc_;
+            acc_ = nullptr;
+        }
+        envelope_corrupted_ = that.envelope_corrupted_;
+        if (that.has_semantic_envelope_ && !that.envelope_corrupted_ &&
+            that.vec_dim_ > 0 && that.q_centroid_ != nullptr &&
+            ensure_centroid_buf(that.vec_dim_)) {
+            vec_dim_ = that.vec_dim_;
+            vec_count_ = that.vec_count_;
+            vec_scale_ = that.vec_scale_;
+            vec_radius_ = that.vec_radius_;
+            std::memcpy(q_centroid_, that.q_centroid_, vec_dim_);
+            has_semantic_envelope_ = true;
+        } else {
+            has_semantic_envelope_ = false;
+            vec_dim_ = 0;
+            vec_count_ = 0;
+            vec_scale_ = 0.0f;
+            vec_radius_ = 0.0f;
+        }
+    }
+
+    void merge_envelope_from(const BlobStatistic& that) {
+        finalize_semantic_envelope();
+        that.finalize_semantic_envelope();
+        if (that.count_ == 0) {
+            return;
+        }
+        if (envelope_corrupted_ || that.envelope_corrupted_) {
+            envelope_corrupted_ = true;
+            has_semantic_envelope_ = false;
+            return;
+        }
+        if (!that.has_semantic_envelope_) {
+            if (has_semantic_envelope_) {
+                envelope_corrupted_ = true;
+                has_semantic_envelope_ = false;
+            }
+            return;
+        }
+        if (!has_semantic_envelope_) {
+            if (count_ > that.count_) {
+                // Earlier rows had no semantic envelope; cannot bound them.
+                envelope_corrupted_ = true;
+                return;
+            }
+            copy_envelope_from(that);
+            return;
+        }
+        if (vec_dim_ != that.vec_dim_ || q_centroid_ == nullptr ||
+            that.q_centroid_ == nullptr) {
+            envelope_corrupted_ = true;
+            has_semantic_envelope_ = false;
+            return;
+        }
+        const uint16_t d = vec_dim_;
+        const double n1 = static_cast<double>(vec_count_ > 0 ? vec_count_ : 1);
+        const double n2 =
+            static_cast<double>(that.vec_count_ > 0 ? that.vec_count_ : 1);
+        const double inv_total = 1.0 / (n1 + n2);
+        std::vector<float> c1(d), c2(d), c_mean(d);
+        for (uint16_t j = 0; j < d; ++j) {
+            c1[j] = static_cast<float>(q_centroid_[j]) * vec_scale_;
+            c2[j] = static_cast<float>(that.q_centroid_[j]) * that.vec_scale_;
+            c_mean[j] = static_cast<float>((n1 * c1[j] + n2 * c2[j]) * inv_total);
+        }
+        float new_scale = 0.0f;
+        std::vector<float> c_hat;
+        common::quantize_centroid_int8(c_mean, new_scale, q_centroid_, c_hat);
+        double d1_sq = 0.0, d2_sq = 0.0;
+        for (uint16_t j = 0; j < d; ++j) {
+            const double e1 = static_cast<double>(c1[j]) - c_hat[j];
+            const double e2 = static_cast<double>(c2[j]) - c_hat[j];
+            d1_sq += e1 * e1;
+            d2_sq += e2 * e2;
+        }
+        const float r1_bound = vec_radius_ + static_cast<float>(std::sqrt(d1_sq));
+        const float r2_bound =
+            that.vec_radius_ + static_cast<float>(std::sqrt(d2_sq));
+        vec_scale_ = new_scale;
+        vec_radius_ = std::max(r1_bound, r2_bound) + 1e-5f;
+        vec_count_ += that.vec_count_;
+        has_semantic_envelope_ = true;
+    }
+
     void clone_from(const BlobStatistic& that) {
         count_ = that.count_;
         start_time_ = that.start_time_;
         end_time_ = that.end_time_;
+        copy_envelope_from(that);
     }
 
-    FORCE_INLINE void update(int64_t time, common::String value) {
+    FORCE_INLINE void update(int64_t time, common::String value) override {
         BLOB_STAT_UPDATE(time, value);
+        if (envelope_corrupted_) {
+            return;
+        }
+        if (common::is_mmv1_blob(value.buf_, value.len_)) {
+            if (acc_ == nullptr) {
+                if (count_ > 1) {
+                    // Mixed non-vector and vector blobs in same chunk.
+                    envelope_corrupted_ = true;
+                    has_semantic_envelope_ = false;
+                    return;
+                }
+                acc_ = new common::SemanticAccumulator();
+            }
+            if (!acc_->add_blob(value.buf_, value.len_)) {
+                envelope_corrupted_ = true;
+                has_semantic_envelope_ = false;
+                delete acc_;
+                acc_ = nullptr;
+            }
+        } else if (acc_ != nullptr || has_semantic_envelope_) {
+            envelope_corrupted_ = true;
+            has_semantic_envelope_ = false;
+            if (acc_ != nullptr) {
+                delete acc_;
+                acc_ = nullptr;
+            }
+        }
     }
 
-    FORCE_INLINE common::TSDataType get_type() { return common::BLOB; }
+    FORCE_INLINE common::TSDataType get_type() override { return common::BLOB; }
 
-    int serialize_typed_stat(common::ByteStream& out) { return common::E_OK; }
-    int deserialize_typed_stat(common::ByteStream& in) { return common::E_OK; }
-    int merge_with(Statistic* stat) {
-        MERGE_BLOB_STAT_FROM(BlobStatistic, stat);
+    int serialize_typed_stat(common::ByteStream& out) override {
+        finalize_semantic_envelope();
+        int ret = common::E_OK;
+        const uint8_t flag =
+            (has_semantic_envelope_ && !envelope_corrupted_ && vec_dim_ > 0 &&
+             q_centroid_ != nullptr)
+                ? 1
+                : 0;
+        if (RET_FAIL(common::SerializationUtil::write_ui8(flag, out))) {
+            return ret;
+        }
+        if (flag == 0) {
+            return common::E_OK;
+        }
+        if (RET_FAIL(common::SerializationUtil::write_ui16(vec_dim_, out))) {
+        } else if (RET_FAIL(
+                       common::SerializationUtil::write_ui32(vec_count_, out))) {
+        } else if (RET_FAIL(
+                       common::SerializationUtil::write_float(vec_scale_, out))) {
+        } else if (RET_FAIL(common::SerializationUtil::write_float(vec_radius_,
+                                                                   out))) {
+        } else if (RET_FAIL(out.write_buf(
+                       reinterpret_cast<const char*>(q_centroid_), vec_dim_))) {
+        }
+        return ret;
     }
-    int deep_copy_from(Statistic* stat) {
-        DEEP_COPY_BLOB_STAT_FROM(BlobStatistic, stat);
+
+    int deserialize_typed_stat(common::ByteStream& in) override {
+        int ret = common::E_OK;
+        uint8_t flag = 0;
+        if (RET_FAIL(common::SerializationUtil::read_ui8(flag, in))) {
+            return ret;
+        }
+        has_semantic_envelope_ = false;
+        envelope_corrupted_ = false;
+        vec_dim_ = 0;
+        vec_count_ = 0;
+        vec_scale_ = 0.0f;
+        vec_radius_ = 0.0f;
+        if (flag == 0) {
+            return common::E_OK;
+        }
+        uint16_t dim = 0;
+        uint32_t vcount = 0;
+        float scale = 0.0f;
+        float radius = 0.0f;
+        if (RET_FAIL(common::SerializationUtil::read_ui16(dim, in))) {
+            return ret;
+        }
+        if (dim == 0 || dim > common::MMV1_MAX_DIM) {
+            return common::E_TSFILE_CORRUPTED;
+        }
+        if (RET_FAIL(common::SerializationUtil::read_ui32(vcount, in))) {
+            return ret;
+        }
+        if (RET_FAIL(common::SerializationUtil::read_float(scale, in))) {
+            return ret;
+        }
+        if (RET_FAIL(common::SerializationUtil::read_float(radius, in))) {
+            return ret;
+        }
+        if (!ensure_centroid_buf(dim)) {
+            return common::E_OOM;
+        }
+        uint32_t read_len = 0;
+        if (RET_FAIL(in.read_buf(reinterpret_cast<char*>(q_centroid_), dim,
+                                 read_len)) ||
+            read_len != dim) {
+            return common::E_TSFILE_CORRUPTED;
+        }
+        vec_dim_ = dim;
+        vec_count_ = vcount;
+        vec_scale_ = scale;
+        vec_radius_ = radius;
+        has_semantic_envelope_ = true;
+        return common::E_OK;
+    }
+
+    int merge_with(Statistic* stat) override {
+        if (UNLIKELY(stat == nullptr)) {
+            return common::E_INVALID_ARG;
+        }
+        BlobStatistic* typed_stat = dynamic_cast<BlobStatistic*>(stat);
+        if (UNLIKELY(typed_stat == nullptr)) {
+            return common::E_TYPE_NOT_MATCH;
+        }
+        if (UNLIKELY(typed_stat->count_ == 0)) {
+            return common::E_OK;
+        }
+        const bool was_empty = (count_ == 0);
+        if (was_empty) {
+            count_ = typed_stat->count_;
+            start_time_ = typed_stat->start_time_;
+            end_time_ = typed_stat->end_time_;
+            copy_envelope_from(*typed_stat);
+        } else {
+            count_ += typed_stat->count_;
+            if (typed_stat->start_time_ < start_time_) {
+                start_time_ = typed_stat->start_time_;
+            }
+            if (typed_stat->end_time_ > end_time_) {
+                end_time_ = typed_stat->end_time_;
+            }
+            merge_envelope_from(*typed_stat);
+        }
+        return common::E_OK;
+    }
+
+    int deep_copy_from(Statistic* stat) override {
+        if (UNLIKELY(stat == nullptr)) {
+            return common::E_INVALID_ARG;
+        }
+        BlobStatistic* typed_stat = dynamic_cast<BlobStatistic*>(stat);
+        if (UNLIKELY(typed_stat == nullptr)) {
+            return common::E_TYPE_NOT_MATCH;
+        }
+        clone_from(*typed_stat);
+        return common::E_OK;
     }
 
    private:
     common::PageArena* pa_;
+    bool owns_pa_;
+    mutable bool has_semantic_envelope_;
+    mutable bool envelope_corrupted_;
+    mutable uint16_t vec_dim_;
+    mutable uint32_t vec_count_;
+    mutable float vec_scale_;
+    mutable float vec_radius_;
+    mutable int8_t* q_centroid_;
+    mutable uint16_t q_centroid_cap_;
+    mutable common::SemanticAccumulator* acc_;
 };
 
 FORCE_INLINE uint32_t get_typed_statistic_sizeof(common::TSDataType type) {

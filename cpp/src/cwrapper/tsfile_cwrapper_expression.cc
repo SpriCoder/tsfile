@@ -19,6 +19,7 @@
 #include <cstring>
 #include <new>
 
+#include "common/semantic_vector.h"
 #include "cwrapper/tsfile_cwrapper.h"
 #include "reader/tsfile_reader.h"
 
@@ -146,6 +147,64 @@ ERRNO tsfile_expression_between(const char* column,
         if (!to_literal(lower, lo) || !to_literal(upper, hi)) return nullptr;
         return E::between(column, std::move(lo), std::move(hi), is_not);
     });
+}
+
+ERRNO tsfile_expression_semantic_sim(const char* column,
+                                     const float* query_vec, uint32_t dim,
+                                     float threshold, ExpressionHandle* out) {
+    return tsfile_expression_semantic_sim_ex(column, query_vec, dim, threshold,
+                                             1.0f, out);
+}
+
+ERRNO tsfile_expression_semantic_sim_ex(const char* column,
+                                        const float* query_vec, uint32_t dim,
+                                        float threshold, float radius_scale,
+                                        ExpressionHandle* out) {
+    if (query_vec == nullptr || dim == 0 || dim > common::MMV1_MAX_DIM ||
+        radius_scale < 0.0f) {
+        if (out) *out = nullptr;
+        return common::E_INVALID_ARG;
+    }
+    return make_expression(column, out, [&]() -> E::Ptr {
+        std::vector<float> q(query_vec, query_vec + dim);
+        return E::semantic_sim(column, std::move(q), threshold, radius_scale);
+    });
+}
+
+void tsfile_reset_semantic_pruning_stats(void) {
+    common::g_semantic_chunks_examined.store(0, std::memory_order_relaxed);
+    common::g_semantic_chunks_pruned.store(0, std::memory_order_relaxed);
+    common::g_semantic_pages_examined.store(0, std::memory_order_relaxed);
+    common::g_semantic_pages_pruned.store(0, std::memory_order_relaxed);
+    common::g_semantic_splits.store(0, std::memory_order_relaxed);
+}
+
+void tsfile_get_semantic_pruning_stats(TsFileSemanticPruningStats* out) {
+    if (out == nullptr) return;
+    out->chunks_examined =
+        common::g_semantic_chunks_examined.load(std::memory_order_relaxed);
+    out->chunks_pruned =
+        common::g_semantic_chunks_pruned.load(std::memory_order_relaxed);
+    out->pages_examined =
+        common::g_semantic_pages_examined.load(std::memory_order_relaxed);
+    out->pages_pruned =
+        common::g_semantic_pages_pruned.load(std::memory_order_relaxed);
+    out->semantic_splits =
+        common::g_semantic_splits.load(std::memory_order_relaxed);
+}
+
+ERRNO tsfile_set_semantic_split_config(float threshold, uint32_t min_points,
+                                       bool flush_on_split) {
+    if (threshold < 0.0f) {
+        return common::E_INVALID_ARG;
+    }
+    common::g_semantic_split_threshold.store(threshold,
+                                             std::memory_order_relaxed);
+    common::g_semantic_split_min_points.store(min_points > 0 ? min_points : 1,
+                                              std::memory_order_relaxed);
+    common::g_semantic_split_flush_chunk.store(flush_on_split,
+                                               std::memory_order_relaxed);
+    return common::E_OK;
 }
 
 ExpressionHandle tsfile_expression_and(ExpressionHandle left,

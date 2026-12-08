@@ -22,6 +22,7 @@
 #include <iostream>
 
 #include "common/global.h"
+#include "common/semantic_vector.h"
 #include "reader/prepared_series.h"
 #ifdef ENABLE_THREADS
 #include "common/thread_pool.h"
@@ -329,8 +330,18 @@ int TsFileSeriesScanIterator::get_next(TsBlock*& ret_tsblock, bool alloc,
                     if (should_skip_chunk_by_time(time_cm, min_time_hint)) {
                         continue;
                     }
+                    if (field_filter_ != nullptr) {
+                        common::g_semantic_chunks_examined.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
                     const auto match = classify_multi_chunk(time_cm, value_cms);
-                    if (match == FieldFilter::StatisticsMatch::None) continue;
+                    if (match == FieldFilter::StatisticsMatch::None) {
+                        if (field_filter_ != nullptr) {
+                            common::g_semantic_chunks_pruned.fetch_add(
+                                1, std::memory_order_relaxed);
+                        }
+                        continue;
+                    }
                     const bool field_all_match =
                         match == FieldFilter::StatisticsMatch::All;
                     if (field_all_match &&

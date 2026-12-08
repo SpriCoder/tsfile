@@ -151,6 +151,11 @@ int bind_value_leaf(Expression& node, common::TSDataType type) {
         }
         case COMPARISON:
             break;
+        case SEMANTIC_SIM:
+            if (type != common::BLOB || operand.semantic_query.empty()) {
+                return common::E_NOT_SUPPORT;
+            }
+            return common::E_OK;
         default:
             return common::E_NOT_SUPPORT;
     }

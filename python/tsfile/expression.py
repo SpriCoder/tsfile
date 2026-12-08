@@ -119,6 +119,28 @@ class Between(Expression):
         return f"Expression({self.column_name} {op} {self.lower!r} AND {self.upper!r})"
 
 
+class SemanticSim(Expression):
+    """MMTsFile semantic cosine-similarity filter on an MMV1 BLOB embedding column."""
+
+    def __init__(self, column_name: str, query_vec, threshold: float, radius_scale: float = 1.0):
+        self.column_name = column_name
+        arr = np.ascontiguousarray(query_vec, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            raise ValueError("query_vec must be non-empty")
+        norm = float(np.linalg.norm(arr))
+        if norm > 1e-12:
+            arr = arr / norm
+        self.query_vector = np.ascontiguousarray(arr, dtype=np.float32)
+        self.threshold = float(threshold)
+        self.radius_scale = float(radius_scale)
+
+    def __repr__(self):
+        return (
+            f"Expression(semantic_sim({self.column_name}, dim={self.query_vector.size}, "
+            f"radius_scale={self.radius_scale:.3f}) >= {self.threshold:.4f})"
+        )
+
+
 class And(Expression):
     """Logical AND of two expressions."""
 
@@ -199,6 +221,10 @@ class _Column:
 
     def not_regexp(self, pattern: str) -> Expression:
         return Comparison(self.name, pattern, Comparison.NOT_REGEXP)
+
+    def semantic_sim(self, query_vec, threshold: float, radius_scale: float = 1.0) -> Expression:
+        """Filter an MMV1 embedding BLOB column by cosine similarity >= threshold."""
+        return SemanticSim(self.name, query_vec, threshold, radius_scale=radius_scale)
 
 
 def col(name: str) -> _Column:

@@ -103,6 +103,9 @@ from .tsfile_py_cpp import (
     set_parallel_write_enabled,
     set_thread_count,
     set_tsfile_config,
+    set_semantic_split_config,
+    reset_semantic_pruning_stats,
+    get_semantic_pruning_stats,
 )
 from .tsfile_table_writer import TsFileTableWriter
 from .utils import to_dataframe, dataframe_to_tsfile

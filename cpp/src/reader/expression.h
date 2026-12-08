@@ -45,7 +45,8 @@ enum ExpressionType {
     BETWEEN,
     NOT_BETWEEN,
     REGEXP,
-    NOT_REGEXP
+    NOT_REGEXP,
+    SEMANTIC_SIM
 };
 
 struct Expression {
@@ -101,6 +102,9 @@ struct Expression {
     // E_INVALID_ARG.
     static Ptr regexp(std::string reference, std::string pattern,
                       bool negated = false);
+    static Ptr semantic_sim(std::string reference,
+                            std::vector<float> query_vec, float threshold,
+                            float radius_scale = 1.0f);
 
     struct Operand {
         std::string reference;
@@ -108,6 +112,9 @@ struct Expression {
         Literal literal;
         Literal upper;
         std::shared_ptr<const std::regex> pattern;
+        std::vector<float> semantic_query;
+        float semantic_threshold = 0.0f;
+        float semantic_radius_scale = 1.0f;
         Operand(std::string name, CompareOp op, Literal value,
                 Literal upper_bound)
             : reference(std::move(name)),
