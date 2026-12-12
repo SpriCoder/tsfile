@@ -162,16 +162,23 @@ bool statistics_match(const Expression& expr,
                 const auto& q = expr.operand_->semantic_query;
                 const float tau = expr.operand_->semantic_threshold;
                 const float rscale = expr.operand_->semantic_radius_scale;
-                const float ub = blob_stat->cosine_upper_bound(
-                    q.data(), static_cast<uint32_t>(q.size()), rscale);
-                const float lb = blob_stat->cosine_lower_bound(
-                    q.data(), static_cast<uint32_t>(q.size()), rscale);
+                const uint32_t qdim = static_cast<uint32_t>(q.size());
+                // The relaxed radius scale may only make a block *skippable*.
+                // The "every row matches, skip row verification" shortcut
+                // must use the strict (scale = 1) bound, otherwise a relaxed
+                // scale admits rows that fail the predicate.
                 if (!negated) {
                     // Predicate: sim >= tau
-                    return all ? (lb >= tau) : (ub >= tau);
+                    return all ? (blob_stat->cosine_lower_bound(
+                                      q.data(), qdim, 1.0f) >= tau)
+                               : (blob_stat->cosine_upper_bound(
+                                      q.data(), qdim, rscale) >= tau);
                 } else {
                     // Negated predicate: sim < tau
-                    return all ? (ub < tau) : (lb < tau);
+                    return all ? (blob_stat->cosine_upper_bound(
+                                      q.data(), qdim, 1.0f) < tau)
+                               : (blob_stat->cosine_lower_bound(
+                                      q.data(), qdim, rscale) < tau);
                 }
             }
         }
